@@ -18,6 +18,9 @@ use tracing::{debug, warn};
 const QUEUE_SIZE: usize = 1024 * 16;
 const MAX_RECONNECTS: usize = 5;
 const RECONNECT_BACKOFF_BASE: Duration = Duration::from_millis(100);
+// Both sides dialing each other within this window is treated as a
+// simultaneous dial and resolved deterministically (see `attach_incoming`).
+const SIMULTANEOUS_DIAL_WINDOW: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone)]
 pub struct Conn {
@@ -52,6 +55,8 @@ struct ConnActor {
     last_reconnect: tokio::time::Instant,
     reconnect_backoff: Duration,
     reconnect_count: AtomicUsize,
+    // when the current connection was established, if it was dialed by us
+    dialed_at: Option<tokio::time::Instant>,
 
     external_sender: tokio::sync::broadcast::Sender<DirectMessage>,
 
@@ -113,8 +118,11 @@ impl Conn {
         tokio::spawn({
             let s = s.clone();
             async move {
-                if let Ok(conn) = endpoint.connect(endpoint_id, crate::Direct::ALPN).await {
-                    let _ = s.incoming_connection(conn, false).await;
+                if let Ok((conn, send, recv)) = dial(&endpoint, endpoint_id).await {
+                    let _ = s
+                        .api
+                        .call(act!(actor => actor.attach_dialed(conn, send, recv)))
+                        .await;
                 }
             }
         });
@@ -144,11 +152,25 @@ impl Conn {
         self.api.call(act_ok!(actor => actor.write(pkg))).await
     }
 
-    pub async fn incoming_connection(&self, conn: Connection, accept_not_open: bool) -> Result<()> {
+    pub async fn incoming_connection(
+        &self,
+        conn: Connection,
+        send_stream: SendStream,
+        recv_stream: RecvStream,
+    ) -> Result<()> {
         self.api
-            .call(act!(actor => actor.incoming_connection(conn, accept_not_open)))
+            .call(act!(actor => actor.attach_incoming(conn, send_stream, recv_stream)))
             .await
     }
+}
+
+async fn dial(
+    endpoint: &Endpoint,
+    endpoint_id: EndpointId,
+) -> Result<(Connection, SendStream, RecvStream)> {
+    let conn = endpoint.connect(endpoint_id, crate::Direct::ALPN).await?;
+    let (send_stream, recv_stream) = conn.open_bi().await?;
+    Ok((conn, send_stream, recv_stream))
 }
 
 impl Actor<anyhow::Error> for ConnActor {
@@ -163,6 +185,9 @@ impl Actor<anyhow::Error> for ConnActor {
             tokio::select! {
                 Ok(action) = self.rx.recv_async() => {
                     action(self).await;
+                    if self.state == ConnState::Closed {
+                        break;
+                    }
                 }
                 _ = reconnect_ticker.tick(), if self.state != ConnState::Closed => {
 
@@ -196,6 +221,12 @@ impl Actor<anyhow::Error> for ConnActor {
                 }, if self.state != ConnState::Closed && self.recv_stream.is_some() => {
                     if let Ok(frame_size) = stream_recv {
                         let _res = self.remote_read_next(frame_size).await;
+                    } else {
+                        // stream is gone: drop it so we reconnect instead of
+                        // polling a dead stream in a hot loop
+                        self.send_stream = None;
+                        self.recv_stream = None;
+                        self.set_state(ConnState::Disconnected);
                     }
                 }
                 _ = self.sender_notify.notified(), if self.conn.is_some() && self.state == ConnState::Open => {
@@ -260,6 +291,7 @@ impl ConnActor {
             conn_endpoint_id,
             self_handle,
             reconnect_count: AtomicUsize::new(0),
+            dialed_at: None,
         }
     }
 
@@ -282,19 +314,69 @@ impl ConnActor {
         self.sender_notify.notify_one();
     }
 
-    pub async fn incoming_connection(
+    fn has_live_connection(&self) -> bool {
+        self.state == ConnState::Open
+            && self.send_stream.is_some()
+            && self
+                .conn
+                .as_ref()
+                .is_some_and(|c| c.close_reason().is_none())
+    }
+
+    // Connection accepted from the remote peer.
+    async fn attach_incoming(
         &mut self,
         conn: Connection,
-        accept_not_open: bool,
+        send_stream: SendStream,
+        recv_stream: RecvStream,
     ) -> Result<()> {
-        let (send_stream, recv_stream) = if accept_not_open {
-            conn.accept_bi().await?
-        } else {
-            conn.open_bi().await?
-        };
+        // If both sides dialed at the same time each would replace its own
+        // connection with the other's and close both. The connection dialed by
+        // the smaller endpoint id wins. An older connection is always replaced:
+        // the remote most likely restarted.
+        let just_dialed = self
+            .dialed_at
+            .is_some_and(|t| t.elapsed() < SIMULTANEOUS_DIAL_WINDOW);
+        if just_dialed && self.has_live_connection() && self.endpoint.id() < self.conn_endpoint_id {
+            conn.close(VarInt::from_u32(409), b"simultaneous dial");
+            return Ok(());
+        }
+        self.dialed_at = None;
+        self.attach(conn, send_stream, recv_stream)
+    }
 
+    // Connection we dialed ourselves.
+    async fn attach_dialed(
+        &mut self,
+        conn: Connection,
+        mut send_stream: SendStream,
+        recv_stream: RecvStream,
+    ) -> Result<()> {
+        if self.has_live_connection() {
+            // the remote reached us first
+            conn.close(VarInt::from_u32(409), b"simultaneous dial");
+            return Ok(());
+        }
+        // QUIC only announces a stream to the remote once data is sent on it.
+        // Without this the remote would not notice the connection until our
+        // first packet.
+        let hello = postcard::to_stdvec(&DirectMessage::IDontLikeWarnings)?;
+        send_stream.write_u32_le(hello.len() as u32).await?;
+        send_stream.write_all(&hello).await?;
+
+        self.dialed_at = Some(tokio::time::Instant::now());
+        self.attach(conn, send_stream, recv_stream)
+    }
+
+    fn attach(
+        &mut self,
+        conn: Connection,
+        send_stream: SendStream,
+        recv_stream: RecvStream,
+    ) -> Result<()> {
         if conn.close_reason().is_some() {
-            self.state = ConnState::Closed;
+            // keep the actor alive, the reconnect ticker takes over
+            self.state = ConnState::Disconnected;
             return Err(anyhow::anyhow!("connection closed"));
         }
 
@@ -305,9 +387,8 @@ impl ConnActor {
         self.sender_notify.notify_one();
         self.receiver_notify.notify_one();
         self.reconnect_backoff = RECONNECT_BACKOFF_BASE;
-
-        // SHOULD NOT CHANGE but just for sanity
-        //self.conn_node_id = self.conn.clone().expect("new_conn").remote_node_id()?;
+        self.reconnect_count
+            .store(0, std::sync::atomic::Ordering::SeqCst);
 
         Ok(())
     }
@@ -330,11 +411,10 @@ impl ConnActor {
             let endpoint = self.endpoint.clone();
             let conn_node_id = self.conn_endpoint_id;
             async move {
-                if let Ok(conn) = endpoint.connect(conn_node_id, crate::Direct::ALPN).await {
+                if let Ok((conn, send, recv)) = dial(&endpoint, conn_node_id).await {
                     let _ = api
-                        .call(act!(actor => actor.incoming_connection(conn, false)))
+                        .call(act!(actor => actor.attach_dialed(conn, send, recv)))
                         .await;
-                    let _ = api.call(act_ok!(actor => async move { actor.reconnect_count.store(0, std::sync::atomic::Ordering::SeqCst) })).await;
                 } else {
                     let _ = api.call(act_ok!(actor => async move { actor.reconnect_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) })).await;
                 }

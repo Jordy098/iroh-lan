@@ -1,7 +1,12 @@
-use std::{collections::BTreeMap, net::Ipv4Addr, time::Duration};
+use std::{
+    collections::{BTreeMap, HashSet},
+    net::Ipv4Addr,
+    time::Duration,
+};
 
 use distributed_topic_tracker::{
-    AutoDiscoveryGossip, GossipReceiver, GossipSender, RecordPublisher, Topic, TopicId,
+    AutoDiscoveryGossip, GossipReceiver, GossipRecordContent, GossipSender, RecordPublisher, Topic,
+    TopicId, unix_minute,
 };
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use futures::StreamExt;
@@ -22,6 +27,13 @@ use tracing::{debug, info};
 
 use actor_helper::{Action, Actor, Handle, act, act_ok};
 
+use crate::identity::{network_secret, network_subnet, same_subnet, topic_hash};
+
+const IP_TICK: Duration = Duration::from_millis(500);
+const IP_CONFLICT_CHECK: Duration = Duration::from_secs(5);
+const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(30);
+const REJOIN_INTERVAL: Duration = Duration::from_secs(5);
+
 #[derive(Debug, Clone)]
 pub struct Builder {
     entry_name: String,
@@ -32,6 +44,8 @@ pub struct Builder {
     gossip: Option<Gossip>,
     docs: Option<Docs>,
     blobs: MemStore,
+    preferred_ip: Option<Ipv4Addr>,
+    known_peers: Vec<EndpointId>,
 }
 
 impl Builder {
@@ -79,6 +93,18 @@ impl Builder {
         self
     }
 
+    /// IP to ask for if it is still free, usually the one from the last session.
+    pub fn preferred_ip(mut self, ip: Option<Ipv4Addr>) -> Self {
+        self.preferred_ip = ip;
+        self
+    }
+
+    /// Peers from earlier sessions. Dialed directly in addition to discovery.
+    pub fn known_peers(mut self, peers: Vec<EndpointId>) -> Self {
+        self.known_peers = peers;
+        self
+    }
+
     pub async fn build(&self) -> Result<Router> {
         let endpoint = if let Some(ep) = &self.endpoint {
             ep.clone()
@@ -97,15 +123,9 @@ impl Builder {
         };
         let blobs = self.blobs.clone();
 
-        let topic_initials = format!("lanparty-{}", self.entry_name);
-        let secret_initials = format!("{topic_initials}-{}-secret", self.password)
-            .as_bytes()
-            .to_vec();
-
-        let mut topic_hasher = sha2::Sha512::new();
-        topic_hasher.update("iroh-lan-topic");
-        topic_hasher.update(&secret_initials);
-        let topic_hash: [u8; 32] = topic_hasher.finalize()[..32].try_into()?;
+        let secret_initials = network_secret(&self.entry_name, &self.password);
+        let topic_hash = topic_hash(&self.entry_name, &self.password);
+        let subnet = network_subnet(&self.entry_name, &self.password);
 
         let signing_key = SigningKey::from_bytes(&self.secret_key.to_bytes());
         let record_publisher = RecordPublisher::new(
@@ -115,16 +135,26 @@ impl Builder {
             None,
             secret_initials,
         );
-        let topic = if self.creator_mode {
-            gossip
-                .subscribe_and_join_with_auto_discovery_no_wait(record_publisher)
-                .await?
-        } else {
-            gossip
-                .subscribe_and_join_with_auto_discovery(record_publisher)
-                .await?
-        };
+        let topic = gossip
+            .subscribe_and_join_with_auto_discovery_no_wait(record_publisher.clone())
+            .await?;
         let (gossip_sender, gossip_receiver) = topic.split().await?;
+
+        // Discovery keeps running in the background. Dialing the peers we
+        // already know on top of it is faster and works without the dht.
+        if !self.creator_mode {
+            let mut rejoin = tokio::time::interval(REJOIN_INTERVAL);
+            while !gossip_receiver.is_joined().await {
+                tokio::select! {
+                    _ = rejoin.tick() => {
+                        if !self.known_peers.is_empty() {
+                            let _ = gossip_sender.join_peers(self.known_peers.clone(), None).await;
+                        }
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+                }
+            }
+        }
 
         let doc_peers = gossip_receiver
             .neighbors()
@@ -143,6 +173,7 @@ impl Builder {
             })
             .await?;
 
+        let mut last_sync = tokio::time::Instant::now();
         while match doc.get_sync_peers().await {
             Ok(Some(peers)) => peers.is_empty(),
             Ok(None) => true,
@@ -150,8 +181,23 @@ impl Builder {
         } {
             debug!("Waiting for doc to be ready...");
             tokio::time::sleep(Duration::from_millis(100)).await;
+
+            // the peer we started with may be gone already, try the current ones
+            if last_sync.elapsed() > REJOIN_INTERVAL {
+                last_sync = tokio::time::Instant::now();
+                let _ = doc.start_sync(neighbor_addrs(&gossip_receiver).await).await;
+            }
         }
 
+        let maintenance = tokio::spawn(maintain(
+            record_publisher,
+            gossip_sender.clone(),
+            gossip_receiver.clone(),
+            doc.clone(),
+            self.known_peers.clone(),
+        ));
+
+        let preferred_ip = self.preferred_ip.filter(|ip| same_subnet(*ip, subnet));
         let (api, rx) = Handle::channel();
         tokio::spawn(async move {
             let mut router_actor = RouterActor {
@@ -165,6 +211,11 @@ impl Builder {
                 rx,
                 blobs,
                 my_ip: RouterIp::NoIp,
+                subnet,
+                preferred_ip,
+                last_conflict_check: tokio::time::Instant::now(),
+                closing: false,
+                _maintenance: AbortOnDrop(maintenance),
             };
             router_actor.run().await
         });
@@ -184,6 +235,8 @@ impl Default for Builder {
             gossip: None,
             docs: None,
             blobs: MemStore::new(),
+            preferred_ip: None,
+            known_peers: Vec::new(),
         }
     }
 }
@@ -216,6 +269,91 @@ struct RouterActor {
     pub(crate) _topic: Option<Topic>,
 
     pub my_ip: RouterIp,
+    subnet: Ipv4Addr,
+    preferred_ip: Option<Ipv4Addr>,
+    last_conflict_check: tokio::time::Instant,
+    closing: bool,
+    _maintenance: AbortOnDrop,
+}
+
+#[derive(Debug)]
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+async fn neighbor_addrs(gossip_receiver: &GossipReceiver) -> Vec<EndpointAddr> {
+    gossip_receiver
+        .neighbors()
+        .await
+        .into_iter()
+        .map(EndpointAddr::new)
+        .collect()
+}
+
+// Zero padded, cut to the size of a dht record.
+fn record_peers(neighbors: impl IntoIterator<Item = EndpointId>) -> [[u8; 32]; 5] {
+    let mut out = [[0u8; 32]; 5];
+    for (slot, peer) in out.iter_mut().zip(neighbors) {
+        *slot = *peer.as_bytes();
+    }
+    out
+}
+
+/// Keeps a long running node reachable.
+///
+/// - Announces us on the dht. The tracker's own publisher only succeeds with
+///   exactly five neighbors, so without this a peer that comes back later finds
+///   nobody unless we happen to look for it.
+/// - Re-syncs the ip assignments with the current neighbors, they don't recover
+///   by themselves after an outage.
+/// - Dials known peers again if we lost all neighbors.
+async fn maintain(
+    record_publisher: RecordPublisher,
+    gossip_sender: GossipSender,
+    gossip_receiver: GossipReceiver,
+    doc: Doc,
+    known_peers: Vec<EndpointId>,
+) {
+    let mut known: HashSet<EndpointId> = known_peers.into_iter().collect();
+    let mut announced_minute = 0;
+    let mut tick = tokio::time::interval(MAINTENANCE_INTERVAL);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    loop {
+        tick.tick().await;
+
+        let neighbors = gossip_receiver.neighbors().await;
+        if neighbors.is_empty() {
+            if !known.is_empty() {
+                let _ = gossip_sender
+                    .join_peers(known.iter().copied().collect(), None)
+                    .await;
+            }
+        } else {
+            known.extend(neighbors.iter().copied());
+            let _ = doc
+                .start_sync(neighbors.iter().copied().map(EndpointAddr::new).collect())
+                .await;
+        }
+
+        let minute = unix_minute(0);
+        if minute != announced_minute {
+            let content = GossipRecordContent {
+                active_peers: record_peers(neighbors),
+                last_message_hashes: [[0; 32]; 5],
+            };
+            if let Ok(record) = record_publisher.new_record(minute, content) {
+                match record_publisher.publish_record(record).await {
+                    Ok(()) => announced_minute = minute,
+                    Err(e) => debug!("failed to announce on dht: {e}"),
+                }
+            }
+        }
+    }
 }
 
 impl Router {
@@ -236,6 +374,13 @@ impl Router {
             .call(act_ok!(actor => async move {
                     actor.endpoint_id
             }))
+            .await
+    }
+
+    /// Peers we currently hold a gossip connection to.
+    pub async fn get_neighbors(&self) -> Result<HashSet<EndpointId>> {
+        self.api
+            .call(act_ok!(actor => async move { actor._gossip_receiver.neighbors().await }))
             .await
     }
 
@@ -276,27 +421,42 @@ impl Router {
     }
 
     pub async fn close(&self) -> Result<()> {
-        self.api.call(act!(actor => actor.doc.close())).await
+        self.api
+            .call(act!(actor => async move {
+                actor.closing = true;
+                actor.doc.leave().await?;
+                actor.doc.close().await
+            }))
+            .await
     }
 }
 
 impl Actor<anyhow::Error> for RouterActor {
     async fn run(&mut self) -> Result<()> {
-        let mut ip_tick = tokio::time::interval(Duration::from_millis(500));
+        let mut ip_tick = tokio::time::interval(IP_TICK);
         ip_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         loop {
             tokio::select! {
-                Ok(action) = self.rx.recv_async() => {
+                action = self.rx.recv_async() => {
+                    let Ok(action) = action else { break };
                     action(self).await;
+                    if self.closing {
+                        break;
+                    }
                 }
                 _ = tokio::signal::ctrl_c() => {
                     break
                 }
 
-                // advance ip state machine
-                _ = ip_tick.tick(), if !matches!(self.my_ip, RouterIp::AssignedIp(_)) => {
-                    if let Ok(true) = self.advance_ip_state().await {
+                _ = ip_tick.tick() => {
+                    if matches!(self.my_ip, RouterIp::AssignedIp(_)) {
+                        // Two groups that were separated may both have handed out our ip
+                        if self.last_conflict_check.elapsed() > IP_CONFLICT_CHECK {
+                            self.last_conflict_check = tokio::time::Instant::now();
+                            self.resolve_ip_conflict().await;
+                        }
+                    } else if let Ok(true) = self.advance_ip_state().await {
                         info!("Acquired IP: {:?}", self.my_ip);
                     }
                 }
@@ -355,6 +515,34 @@ fn key_ip_candidate_prefix() -> String {
     "/candidates/ip/".to_string()
 }
 
+// "/assigned/ip/{ip}" and "/candidates/ip/{ip}/{endpoint_id}"
+fn ip_from_key(key: &[u8]) -> Option<Ipv4Addr> {
+    std::str::from_utf8(key).ok()?.split('/').nth(3)?.parse().ok()
+}
+
+/// Picks the address to request: the preferred one, else the one after the
+/// highest in use, else the lowest gap.
+fn pick_ip(subnet: Ipv4Addr, used: &HashSet<Ipv4Addr>, preferred: Option<Ipv4Addr>) -> Option<Ipv4Addr> {
+    let [a, b, c, _] = subnet.octets();
+    let host = |h: u8| Ipv4Addr::new(a, b, c, h);
+    let free = |ip: &Ipv4Addr| (2..=254).contains(&ip.octets()[3]) && !used.contains(ip);
+
+    if let Some(ip) = preferred.filter(|ip| same_subnet(*ip, subnet) && free(ip)) {
+        return Some(ip);
+    }
+    let highest = used
+        .iter()
+        .filter(|ip| same_subnet(**ip, subnet))
+        .map(|ip| ip.octets()[3])
+        .max()
+        .unwrap_or(1);
+    let next = host(highest.saturating_add(1));
+    if free(&next) {
+        return Some(next);
+    }
+    (2..=254).map(host).find(free)
+}
+
 fn key_prefix_ip_candidates(ip: Ipv4Addr) -> String {
     format!("/candidates/ip/{ip}/")
 }
@@ -406,16 +594,39 @@ impl RouterActor {
     }
 
     // Assigned IPs
-    async fn read_ip_assignment(&mut self, ip: Ipv4Addr) -> Result<IpAssignment> {
-        postcard::from_bytes::<IpAssignment>(
-            &self
+    //
+    // `Ok(None)` means free. An entry whose content has not arrived yet is an
+    // error, the ip must not be taken in that case.
+    async fn read_ip_assignment(&mut self, ip: Ipv4Addr) -> Result<Option<IpAssignment>> {
+        match self.doc.get_one(query(key_ip_assigned(ip))).await? {
+            Some(entry) => Ok(Some(
+                entry_to_value::<IpAssignment>(self.blobs.clone(), &entry).await?,
+            )),
+            None => Ok(None),
+        }
+    }
+
+    // Every ip with an assignment or a candidate, read from the keys so that
+    // entries whose content is still missing count as well.
+    async fn read_used_ips(&mut self) -> Result<HashSet<Ipv4Addr>> {
+        let me = self.endpoint_id.to_string();
+        let mut used = HashSet::new();
+        for prefix in [key_ip_assigned_prefix(), key_ip_candidate_prefix()] {
+            let entries = self
                 .doc
-                .get_one(query(key_ip_assigned(ip)))
+                .get_many(query_prefix(prefix))
                 .await?
-                .context("no assignment found")?
-                .to_vec(),
-        )
-        .context("failed to deserialize endpoint_id")
+                .collect::<Vec<_>>()
+                .await;
+            for entry in entries.into_iter().flatten() {
+                // our own leftover candidates don't block us
+                if entry.key().ends_with(me.as_bytes()) {
+                    continue;
+                }
+                used.extend(ip_from_key(entry.key()));
+            }
+        }
+        Ok(used)
     }
 
     // Candidate IPs
@@ -447,8 +658,10 @@ impl RouterActor {
 
     // write ip assigned
     async fn write_ip_assignment(&mut self, ip: Ipv4Addr, endpoint_id: EndpointId) -> Result<()> {
-        if self.read_ip_assignment(ip).await.is_ok() {
-            anyhow::bail!("ip already assigned");
+        match self.read_ip_assignment(ip).await? {
+            Some(a) if a.endpoint_id == endpoint_id => return Ok(()),
+            Some(_) => bail!("ip already assigned"),
+            None => {}
         }
 
         // check for multiple candidates
@@ -465,6 +678,11 @@ impl RouterActor {
         });
 
         if candidates[0].endpoint_id != endpoint_id {
+            // Withdraw, otherwise our candidacy would outlive this attempt
+            let _ = self
+                .doc
+                .del(self.author_id, key_ip_candidate(ip, endpoint_id))
+                .await;
             bail!("not the chosen candidate");
         }
 
@@ -491,8 +709,12 @@ impl RouterActor {
         endpoint_id: EndpointId,
     ) -> Result<IpCandidate> {
         // already assigned? don't write
-        if self.read_ip_assignment(ip).await.is_ok() {
-            anyhow::bail!("ip already assigned");
+        if self
+            .read_ip_assignment(ip)
+            .await?
+            .is_some_and(|a| a.endpoint_id != endpoint_id)
+        {
+            bail!("ip already assigned");
         }
 
         // read existing candidates; Ok(vec![]) when none exist
@@ -535,6 +757,12 @@ impl RouterActor {
     async fn advance_ip_state(&mut self) -> Result<bool> {
         match self.my_ip.clone() {
             RouterIp::NoIp => {
+                // Peers still remember us from an earlier session
+                if let Some(ip) = self.own_assignment().await? {
+                    self.my_ip = RouterIp::AssignedIp(ip);
+                    return Ok(true);
+                }
+
                 let next_ip = self.get_next_ip().await?;
 
                 self.my_ip = RouterIp::AquiringIp(
@@ -551,6 +779,7 @@ impl RouterActor {
                         .is_ok()
                     {
                         self.my_ip = RouterIp::AssignedIp(ip_candidate.ip);
+                        return Ok(true);
                     } else {
                         self.my_ip = RouterIp::NoIp;
                     }
@@ -561,40 +790,83 @@ impl RouterActor {
         }
     }
 
-    async fn get_next_ip(&mut self) -> Result<Ipv4Addr> {
-        let all_assigned = self.read_all_ip_assignments().await?;
-        let all_candidates = self.read_all_ip_candidates().await?;
-
-        let all_ips = all_assigned
-            .iter()
-            .map(|assigned| assigned.ip)
-            .chain(all_candidates.iter().map(|candidate| candidate.ip))
+    async fn own_assignment(&mut self) -> Result<Option<Ipv4Addr>> {
+        let mine = self
+            .read_all_ip_assignments()
+            .await?
+            .into_iter()
+            .filter(|a| a.endpoint_id == self.endpoint_id && same_subnet(a.ip, self.subnet))
+            .map(|a| a.ip)
             .collect::<Vec<_>>();
+        Ok(self
+            .preferred_ip
+            .filter(|ip| mine.contains(ip))
+            .or_else(|| mine.first().copied()))
+    }
 
-        let highest_ip = if all_ips.is_empty() {
-            Ipv4Addr::new(172, 22, 0, 2)
-        } else {
-            *all_ips
-                .iter()
-                .max_by_key(|&&ip| ip.octets()[2] as u16 * 256u16 + ip.octets()[3] as u16)
-                .expect("no ips found")
+    async fn resolve_ip_conflict(&mut self) {
+        let RouterIp::AssignedIp(ip) = self.my_ip else {
+            return;
         };
-
-        let next_ip = Ipv4Addr::new(
-            172,
-            22,
-            if highest_ip.octets()[3] == 255 { 1 } else { 0 } + highest_ip.octets()[2],
-            if highest_ip.octets()[3] == 255 {
-                0
-            } else {
-                highest_ip.octets()[3] + 1
-            },
-        );
-
-        // to avoid overflow and therefore duplicates we check if this ip is already contained
-        if all_ips.contains(&next_ip) {
-            bail!("no more ips available");
+        if let Ok(Some(assignment)) = self.read_ip_assignment(ip).await
+            && assignment.endpoint_id != self.endpoint_id
+        {
+            // The latest assignment wins on every node, so exactly one side yields.
+            info!("{ip} now belongs to another peer, requesting a new ip");
+            self.preferred_ip = None;
+            self.my_ip = RouterIp::NoIp;
         }
-        Ok(next_ip)
+    }
+
+    async fn get_next_ip(&mut self) -> Result<Ipv4Addr> {
+        let used = self.read_used_ips().await?;
+        pick_ip(self.subnet, &used, self.preferred_ip).context("no more ips available")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SUBNET: Ipv4Addr = Ipv4Addr::new(10, 80, 7, 0);
+
+    fn ip(host: u8) -> Ipv4Addr {
+        Ipv4Addr::new(10, 80, 7, host)
+    }
+
+    #[test]
+    fn picks_first_next_and_gap() {
+        assert_eq!(pick_ip(SUBNET, &HashSet::new(), None), Some(ip(2)));
+        assert_eq!(pick_ip(SUBNET, &[ip(2), ip(9)].into(), None), Some(ip(10)));
+        assert_eq!(pick_ip(SUBNET, &[ip(2), ip(254)].into(), None), Some(ip(3)));
+        let full = (2..=254).map(ip).collect();
+        assert_eq!(pick_ip(SUBNET, &full, None), None);
+    }
+
+    #[test]
+    fn preferred_ip_only_if_free_and_in_subnet() {
+        let used = [ip(2)].into();
+        assert_eq!(pick_ip(SUBNET, &used, Some(ip(40))), Some(ip(40)));
+        assert_eq!(pick_ip(SUBNET, &used, Some(ip(2))), Some(ip(3)));
+        let foreign = Ipv4Addr::new(172, 22, 0, 5);
+        assert_eq!(pick_ip(SUBNET, &used, Some(foreign)), Some(ip(3)));
+    }
+
+    #[test]
+    fn parses_ips_from_keys() {
+        let id = SecretKey::generate(&mut rand::rng()).public();
+        assert_eq!(ip_from_key(key_ip_assigned(ip(5)).as_bytes()), Some(ip(5)));
+        assert_eq!(ip_from_key(key_ip_candidate(ip(6), id).as_bytes()), Some(ip(6)));
+        assert_eq!(ip_from_key(b"/other"), None);
+    }
+
+    #[test]
+    fn record_peers_accepts_any_count() {
+        let ids: Vec<EndpointId> = (0..7)
+            .map(|_| SecretKey::generate(&mut rand::rng()).public())
+            .collect();
+        assert_eq!(record_peers([]), [[0; 32]; 5]);
+        assert_eq!(record_peers(ids[..1].to_vec())[0], *ids[0].as_bytes());
+        assert_eq!(record_peers(ids.clone())[4], *ids[4].as_bytes());
     }
 }

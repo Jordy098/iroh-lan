@@ -1,196 +1,195 @@
-use iroh_lan::network::Network;
-use once_cell::sync::Lazy;
+mod autostart;
+
+use iroh_lan::manager::{NetworkManager, NetworkStatus};
 use serde::Serialize;
-use tokio::sync::Mutex;
-use tracing::{self, info};
+use tauri::{
+    AppHandle, Manager, State, WindowEvent,
+    menu::{Menu, MenuItem},
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+};
 
-// Re-export lib so main.rs can call run()
-// Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
+const MAIN_WINDOW: &str = "main";
 
-static NETWORK: Lazy<Mutex<Option<Network>>> = Lazy::new(|| {
+/// Without a tray icon there would be no way back to a hidden window.
+struct TrayAvailable(bool);
+
+fn err(e: anyhow::Error) -> String {
+    format!("{e:#}")
+}
+
+#[tauri::command]
+async fn list_networks(manager: State<'_, NetworkManager>) -> Result<Vec<NetworkStatus>, String> {
+    Ok(manager.list())
+}
+
+#[tauri::command]
+async fn add_network(
+    manager: State<'_, NetworkManager>,
+    name: String,
+    password: String,
+) -> Result<String, String> {
+    manager.add(&name, &password).await.map_err(err)
+}
+
+#[tauri::command]
+async fn connect_network(manager: State<'_, NetworkManager>, id: String) -> Result<(), String> {
+    manager.connect(&id).await.map_err(err)
+}
+
+#[tauri::command]
+async fn disconnect_network(manager: State<'_, NetworkManager>, id: String) -> Result<(), String> {
+    manager.disconnect(&id).await.map_err(err)
+}
+
+#[tauri::command]
+async fn remove_network(manager: State<'_, NetworkManager>, id: String) -> Result<(), String> {
+    manager.remove(&id).await.map_err(err)
+}
+
+#[tauri::command]
+async fn network_password(
+    manager: State<'_, NetworkManager>,
+    id: String,
+) -> Result<String, String> {
+    manager.password(&id).map_err(err)
+}
+
+#[derive(Debug, Serialize)]
+struct AutostartStatus {
+    supported: bool,
+    enabled: bool,
+}
+
+#[tauri::command]
+async fn get_autostart() -> Result<AutostartStatus, String> {
+    Ok(AutostartStatus {
+        supported: autostart::SUPPORTED,
+        enabled: autostart::is_enabled().map_err(err)?,
+    })
+}
+
+#[tauri::command]
+async fn set_autostart(enabled: bool) -> Result<(), String> {
+    if enabled {
+        autostart::enable().map_err(err)
+    } else {
+        autostart::disable().map_err(err)
+    }
+}
+
+fn show_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+}
+
+/// Leaves all networks properly, then exits. They stay enabled for next time.
+fn quit(app: &AppHandle) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
+            let _ = window.hide();
+        }
+        app.state::<NetworkManager>().shutdown().await;
+        app.exit(0);
+    });
+}
+
+fn create_tray(app: &AppHandle) -> tauri::Result<()> {
+    let open = MenuItem::with_id(app, "open", "Open iroh-lan", true, None::<&str>)?;
+    let quit_item = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&open, &quit_item])?;
+
+    let mut tray = TrayIconBuilder::new()
+        .tooltip("iroh-lan")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id.as_ref() {
+            "open" => show_window(app),
+            "quit" => quit(app),
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                show_window(tray.app_handle());
+            }
+        });
+    if let Some(icon) = app.default_window_icon() {
+        tray = tray.icon(icon.clone());
+    }
+    tray.build(app)?;
+    Ok(())
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
     #[cfg(debug_assertions)]
     tracing_subscriber::fmt()
         .with_max_level(tracing::Level::INFO)
         .with_thread_ids(true)
         .init();
 
-    Mutex::new(None)
-});
-
-#[derive(Debug, Serialize)]
-pub enum Status {
-    Active,
-    Idle,
-    Pending,
-    Disconnected,
-}
-
-#[derive(Debug, Serialize)]
-pub struct PeerInfo {
-    pub node_id: String,
-    pub ip: String,
-    pub status: Status, // currently always Active; placeholder for future states
-}
-
-#[derive(Debug, Serialize)]
-pub struct MyInfo {
-    pub node_id: String,
-    pub ip: Option<String>,
-}
-
-impl MyInfo {
-    pub async fn from_network(network: &Network) -> anyhow::Result<Self> {
-        let router = network.get_router_handle().await?;
-
-        let ip_state = router.get_ip_state().await?;
-        let node_id = router.get_node_id().await?;
-
-        Ok(Self {
-            node_id: node_id.to_string(),
-            ip: match ip_state {
-                iroh_lan::RouterIp::NoIp => None,
-                iroh_lan::RouterIp::AquiringIp(ip_candidate, _) => {
-                    Some(format!("acquiring {}...", ip_candidate.ip))
-                }
-                iroh_lan::RouterIp::AssignedIp(ipv4_addr) => Some(format!("{ipv4_addr}")),
-            },
-        })
-    }
-}
-
-#[tauri::command]
-async fn create_network(name: String, password: String) -> Result<MyInfo, String> {
-    let mut guard = NETWORK.lock().await;
-    *guard = None; // drop previous router if any
-
-    let network = Network::new(&name, &password)
-        .await
-        .map_err(|e| e.to_string())?;
-    info!(
-        "Joined network with endpoint id {}",
-        network
-            .get_router_handle()
-            .await
-            .map_err(|e| e.to_string())?
-            .get_node_id()
-            .await
-            .map_err(|e| e.to_string())?
-    );
-
-    *guard = Some(network.clone());
-
-    MyInfo::from_network(&network)
-        .await
-        .map_err(|e| e.to_string())
-}
-
-#[derive(Debug, Serialize)]
-pub struct ConnectionState {
-    pub peers: usize,
-    pub ip: Option<String>,
-    pub raw_ip_state: String,
-}
-
-#[tauri::command]
-async fn connection_state() -> Result<ConnectionState, String> {
-    let guard = NETWORK.lock().await;
-    if let Some(network) = guard.as_ref() {
-        // peer count
-        let peers = network
-            .get_peers()
-            .await
-            .map_err(|e| e.to_string())?;
-
-        let router = network.get_router_handle().await.map_err(|e| e.to_string())?;
-        let ip_state = router.get_ip_state().await.map_err(|e| e.to_string())?;
-        let (ip, raw_ip_state) = match ip_state {
-            iroh_lan::RouterIp::NoIp => (None, "NoIp".to_string()),
-            iroh_lan::RouterIp::AquiringIp(candidate, _) => (
-                Some(format!("acquiring {}...", candidate.ip)),
-                "AquiringIp".to_string(),
-            ),
-            iroh_lan::RouterIp::AssignedIp(addr) => (Some(addr.to_string()), "AssignedIp".to_string()),
-        };
-
-        Ok(ConnectionState {
-            peers: peers.len(),
-            ip,
-            raw_ip_state,
-        })
-    } else {
-        Err("not_connected".into())
-    }
-}
-
-#[tauri::command]
-async fn my_info() -> Result<MyInfo, String> {
-    let guard = NETWORK.lock().await;
-    if let Some(network) = guard.as_ref() {
-        MyInfo::from_network(network)
-            .await
-            .map_err(|e| e.to_string())
-    } else {
-        Err("not_connected".into())
-    }
-}
-
-#[tauri::command]
-async fn list_peers() -> Result<Vec<PeerInfo>, String> {
-    let guard = NETWORK.lock().await;
-    if let Some(network) = guard.as_ref() {
-        let direct_handle = network.get_direct_handle().await.map_err(|e| e.to_string())?;
-        let peers = network.get_peers().await.map_err(|e| e.to_string())?;
-        let mut peer_infos = vec![];
-        for peer in peers {
-            let status = direct_handle.get_conn_state(peer.0).await.map_err(|e| e.to_string()).unwrap_or(iroh_lan::ConnState::Idle);
-            peer_infos.push(PeerInfo {
-                node_id: peer.0.to_string(),
-                ip: match peer.1 {
-                    Some(ip) => ip.to_string(),
-                    None => "unknown".to_string(),
-                },
-                status: match status {
-                    iroh_lan::ConnState::Connecting => Status::Disconnected,
-                    iroh_lan::ConnState::Idle => Status::Active,
-                    iroh_lan::ConnState::Open => Status::Active,
-                    iroh_lan::ConnState::Disconnected => Status::Disconnected,
-                    iroh_lan::ConnState::Closed => Status::Disconnected,
-                },
-            });
-        }
-
-        peer_infos.sort_by_key(|p| p.ip.clone());
-
-        Ok(peer_infos)
-    } else {
-        Err("not_connected".into())
-    }
-}
-
-#[tauri::command]
-async fn close(window: tauri::Window) -> Result<(), String> {
-    let mut guard = NETWORK.lock().await;
-    if let Some(network) = guard.as_mut() {
-        network.close().await.map_err(|e| e.to_string())?;
-    }
-    *guard = None; // drop
-    
-    window.close().map_err(|e| e.to_string())?;
-
-    Ok(())
-}
-
-#[cfg_attr(mobile, tauri::mobile_entry_point)]
-pub fn run() {
     tauri::Builder::default()
+        // Has to be the first plugin. Two instances would join the same networks
+        // with the same identity.
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            if !args.iter().any(|a| a == autostart::AUTOSTART_ARG) {
+                show_window(app);
+            }
+        }))
         .plugin(tauri_plugin_opener::init())
-        .invoke_handler(tauri::generate_handler![
-            my_info,
-            list_peers,
-            connection_state,
-            close,
-            create_network,
+        .setup(|app| {
+            let store = app.path().app_data_dir()?.join("networks.json");
+            let manager = NetworkManager::load(store)?;
+            app.manage(manager.clone());
+            tauri::async_runtime::spawn(async move { manager.start_enabled().await });
 
+            let tray = create_tray(app.handle());
+            if let Err(e) = &tray {
+                tracing::warn!("no tray icon available: {e}");
+            }
+            app.manage(TrayAvailable(tray.is_ok()));
+
+            if !(autostart::started_automatically() && tray.is_ok()) {
+                show_window(app.handle());
+            }
+
+            // The executable may have been moved since autostart was enabled
+            #[cfg(not(debug_assertions))]
+            std::thread::spawn(|| {
+                if let Ok(true) = autostart::is_enabled() {
+                    let _ = autostart::enable();
+                }
+            });
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                let app = window.app_handle();
+                if app.state::<TrayAvailable>().0 {
+                    let _ = window.hide();
+                } else {
+                    quit(app);
+                }
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            list_networks,
+            add_network,
+            connect_network,
+            disconnect_network,
+            remove_network,
+            network_password,
+            get_autostart,
+            set_autostart,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

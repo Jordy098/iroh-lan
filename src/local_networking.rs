@@ -47,7 +47,12 @@ struct TunActor {
     rx: actor_helper::Receiver<Action<TunActor>>,
     to_remote_writer: tokio::sync::broadcast::Sender<Ipv4Pkg>,
     _keep_alive_to_remote_writer: tokio::sync::broadcast::Receiver<Ipv4Pkg>,
+    closing: bool,
 }
+
+// Adapters of several networks may come up at the same time. Creating them one
+// by one avoids loading a half written wintun.dll.
+static CREATE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 impl Debug for TunActor {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -60,19 +65,39 @@ impl Debug for TunActor {
 
 impl Tun {
     pub async fn new(
-        free_ip_ending: (u8, u8),
+        ip: Ipv4Addr,
+        network_id: &str,
         to_remote_writer: tokio::sync::broadcast::Sender<Ipv4Pkg>,
     ) -> Result<Self> {
-        let ip = Ipv4Addr::new(172, 22, free_ip_ending.0, free_ip_ending.1);
+        let _create_guard = CREATE_LOCK.lock().await;
 
         #[cfg(target_os = "windows")]
         dll_export().await?;
 
-        let dev = DeviceBuilder::new()
+        let builder = DeviceBuilder::new()
             .ipv4(ip, 24, None)
             .layer(Layer::L3)
-            .mtu(1280)
-            .build_async()?;
+            .mtu(1280);
+
+        // One adapter per network with a stable name. Linux limits interface
+        // names to 15 characters, macOS only allows utunN (chosen by the OS).
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        let builder = builder.name(format!("iroh-{}", &network_id[..network_id.len().min(8)]));
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+        let _ = network_id;
+
+        // A stable guid lets windows remember the adapter (firewall profile)
+        // instead of registering a new network on every connect.
+        #[cfg(target_os = "windows")]
+        let builder = {
+            use sha2::Digest;
+            let hash = sha2::Sha256::digest(format!("iroh-lan-adapter-{network_id}"));
+            let mut guid = [0u8; 16];
+            guid.copy_from_slice(&hash[..16]);
+            builder.device_guid(u128::from_le_bytes(guid))
+        };
+
+        let dev = builder.build_async()?;
 
         let (api, rx) = Handle::channel();
 
@@ -83,6 +108,7 @@ impl Tun {
                 dev,
                 rx,
                 _keep_alive_to_remote_writer: to_remote_writer.subscribe(),
+                closing: false,
             };
             let _ = actor.run().await;
         });
@@ -114,8 +140,13 @@ impl TunActor {
             tokio::select! {
 
                 // Handle API actions
-                Ok(action) = self.rx.recv_async() => {
+                action = self.rx.recv_async() => {
+                    // all handles dropped or closed: dropping the device removes the adapter
+                    let Ok(action) = action else { break };
                     action(self).await;
+                    if self.closing {
+                        break;
+                    }
                 }
                 Ok(len) = self.dev.recv(&mut dev_buf) => {
                     if let Ok(ip_pkg) = Ipv4Pkg::new(&dev_buf[..len]) {
@@ -167,7 +198,7 @@ impl TunActor {
     }
 
     pub async fn close(&mut self) -> Result<()> {
-        let _ = &self.dev;
+        self.closing = true;
         Ok(())
     }
 }

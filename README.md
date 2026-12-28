@@ -24,60 +24,21 @@ Requires admin/sudo rights to create the network interface. No accounts or depen
 
 # UI
 
-The iroh-lan UI is designed for zero-friction, ephemeral networking: no accounts, no central servers, no device lists. Name a network, choose a password, and you’re on a private L3 LAN with anyone who does the same, created out of thin air and gone when you leave.
+No accounts and no central servers: name a network, choose a password, and you're on a private L3 LAN with anyone who does the same. Networks are remembered and stay connected until you disconnect them.
 
-1) Lobby - create or join a network
+**Add a network.** Enter a network name and a password, then click `Save and connect`. It does not matter who creates it, everyone using the same name and password ends up in the same network. The first time you need at least one other peer online to get an IP.
 
-![Lobby](media/ui/1_lobby.png)
+**Several networks at once.** Every network gets its own network adapter and its own subnet, so you can be connected to as many as you like.
 
-Enter any `Network name` and a shared `Password`, then click `Create / Join`.
-- No signup or login.
-- The network is purely peer‑to‑peer over iroh; it exists only while peers keep it alive.
+**Stays connected.** Closing the window keeps the app running in the tray. After quitting or restarting, every network you did not disconnect is joined again, as the same peer and with the same IP as long as nobody else took it.
 
-2) Waiting for at least one peer
+- `Disconnect` leaves a network until you click `Connect`, also across restarts.
+- `Remove` disconnects and forgets the network.
+- `Quit` in the tray menu closes the app. Your networks reconnect the next time it starts.
 
-![Waiting for a peer](media/ui/2_wait_for_at_least_one_peer.png)
+**Reconnect when I turn on this computer** (Windows) starts the app in the tray after you log in. It creates a scheduled task named `iroh-lan` that runs with admin rights, so there is no UAC prompt. Because of that, keep the executable in a folder only admins can write to, such as `Program Files` (the installer does this).
 
-After creating the network, iroh announces it and looks for peers with the same name and password.
-- If you’re first, you’ll see a waiting state until another peer appears.
-- Discovery is distributed-no central service to depend on.
-
-3) Acquiring an IP
-
-![Acquiring IP](media/ui/3_acquiring_ip.png)
-
-With at least one peer present, the network assigns you a virtual IP from a private subnet. This can take a few seconds as peers converge.
-- The UI shows progress while your L3 interface is set up.
-- When ready, your machine can send UDP/TCP/ICMP within the virtual subnet.
-
-4) Minimal network view
-
-![Minimal network](media/ui/4_network_minimal.png)
-
-With one or a few peers, you’ll see your assigned IP and the network’s subnet. This is a fully‑functioning LAN overlay.
-- Ping peers, SSH, host small game servers, or share services-just like the same Wi‑Fi.
-- Everything is ephemeral: close the app and your presence (and the network if you’re the last peer) vanishes.
-
-5) Network running
-
-![Network running](media/ui/5_network_running.png)
-
-As more peers join, the UI lists them with their virtual IPs and status. Traffic flows directly over iroh using NAT traversal where possible.
-- No relay setup, accounts or installation required of any kind.
-- Keep the app open to stay reachable, quit to leave and nothing lingers.
-
-I wanted a more convinient hamachi with less bugs:
-- No accounts or central servers: join by name + password only.
-- Pure P2P over iroh
-- Ephemeral by default
-- Works like a real LAN: UDP/TCP/ICMP at L3, so familiar tools should "just work."
-- Simple cleanup: closing the UI tears everything down-no background services.
-
-Tips
-- Pick a memorable network name and share it with your teammates along with the password.
-- First-time setup can take a few seconds while the network propagates and an IP is assigned.
-- Leave the app running while you play/work, when you’re done, just quit to disappear from the network.
-
+Networks are stored in `networks.json` in the app data folder (`%APPDATA%\com.rustonbd.iroh-lan` on Windows). The file contains the network passwords and your keys **in plain text**. Don't share it, and don't copy it to a second computer: both would claim to be the same peer.
 
 ## Example
 
@@ -114,6 +75,16 @@ async fn main() -> anyhow::Result<()> {
 }
 ```
 
+To save networks and keep several of them connected, use `iroh_lan::manager::NetworkManager`:
+
+```rust
+let manager = NetworkManager::load("networks.json")?;
+manager.start_enabled().await; // everything that was connected last time
+let id = manager.add("network-name", "<password>").await?;
+println!("{:#?}", manager.list());
+manager.disconnect(&id).await?; // stays disconnected after a restart
+```
+
 ## Run UI
 
 Some notes:
@@ -140,6 +111,10 @@ Create a lan party:
 
 ## some network infos
 
-    network: 172.22.0.0/24
-    usable host range: 172.22.0.1 - 172.22.0.254
+Each network uses its own /24 subnet, derived from its name and password:
+
+    network: 10.x.y.0/24 (x = 64 - 254)
+    usable host range: 10.x.y.2 - 10.x.y.254
     subnet mask: 255.255.255.0
+
+Versions before 0.2 used 172.22.0.0/24 for every network and can't connect to newer ones.

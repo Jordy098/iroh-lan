@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{collections::HashSet, net::Ipv4Addr, time::Duration};
 
 use actor_helper::{Action, Actor, Handle, act, act_ok};
 use anyhow::Result;
@@ -6,9 +6,47 @@ use iroh::{Endpoint, EndpointId, SecretKey};
 use iroh_blobs::store::mem::MemStore;
 use iroh_docs::protocol::Docs;
 use iroh_gossip::{net::Gossip, proto::HyparviewConfig};
-use tracing::warn;
+use tracing::{info, warn};
 
-use crate::{Direct, DirectMessage, Router, Tun, local_networking::Ipv4Pkg, router::RouterIp};
+use crate::{
+    Direct, DirectMessage, Router, Tun, identity::network_id, local_networking::Ipv4Pkg,
+    router::RouterIp,
+};
+
+const TUN_TICK: Duration = Duration::from_millis(500);
+const TUN_RETRY: Duration = Duration::from_secs(5);
+const CLOSE_STEP_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// How to join a network. Everything but name and password is optional and
+/// makes us come back as the same peer with the same ip.
+#[derive(Debug, Clone)]
+pub struct NetworkOptions {
+    pub name: String,
+    pub password: String,
+    pub secret_key: SecretKey,
+    pub preferred_ip: Option<Ipv4Addr>,
+    pub known_peers: Vec<EndpointId>,
+}
+
+impl NetworkOptions {
+    /// Joins as a new peer with a random identity.
+    pub fn new(name: &str, password: &str) -> Self {
+        Self {
+            name: name.to_string(),
+            password: password.to_string(),
+            secret_key: SecretKey::generate(&mut rand::rng()),
+            preferred_ip: None,
+            known_peers: Vec::new(),
+        }
+    }
+}
+
+/// State of the virtual network adapter.
+#[derive(Debug, Clone, Default)]
+pub struct TunStatus {
+    pub ip: Option<Ipv4Addr>,
+    pub error: Option<String>,
+}
 
 #[derive(Debug, Clone)]
 pub struct Network {
@@ -25,7 +63,11 @@ struct NetworkActor {
     _router: iroh::protocol::Router,
     _endpoint: iroh::endpoint::Endpoint,
 
+    network_id: String,
     tun: Option<Tun>,
+    tun_status: TunStatus,
+    last_tun_attempt: Option<tokio::time::Instant>,
+    closing: bool,
 
     _local_to_direct_tx: tokio::sync::broadcast::Sender<Ipv4Pkg>,
     local_to_direct_rx: tokio::sync::broadcast::Receiver<Ipv4Pkg>,
@@ -36,7 +78,19 @@ struct NetworkActor {
 
 impl Network {
     pub async fn new(name: &str, password: &str) -> Result<Self> {
-        let secret_key = SecretKey::generate(&mut rand::rng());
+        Self::with_options(NetworkOptions::new(name, password)).await
+    }
+
+    /// Resolves once at least one other peer of the network was found.
+    pub async fn with_options(options: NetworkOptions) -> Result<Self> {
+        let NetworkOptions {
+            name,
+            password,
+            secret_key,
+            preferred_ip,
+            known_peers,
+        } = options;
+        let network_id = network_id(&name, &password);
 
         let endpoint = Endpoint::builder()
             .secret_key(secret_key.clone())
@@ -71,8 +125,10 @@ impl Network {
             .spawn();
 
         let router = crate::Router::builder()
-            .entry_name(name)
-            .password(password)
+            .entry_name(&name)
+            .password(&password)
+            .preferred_ip(preferred_ip)
+            .known_peers(known_peers)
             .secret_key(secret_key)
             .endpoint(endpoint.clone())
             .gossip(gossip)
@@ -92,7 +148,11 @@ impl Network {
                 _router,
                 _endpoint: endpoint,
 
+                network_id,
                 tun: None,
+                tun_status: TunStatus::default(),
+                last_tun_attempt: None,
+                closing: false,
                 _local_to_direct_tx: to_remote_writer,
                 local_to_direct_rx: to_remote_reader,
                 _direct_to_local_tx: direct_connect_tx,
@@ -126,20 +186,40 @@ impl Network {
         self.api.call(act!(actor => actor.router.get_peers())).await
     }
 
+    /// Peers we currently hold a gossip connection to, i.e. that are online.
+    pub async fn get_neighbors(&self) -> Result<HashSet<EndpointId>> {
+        self.api
+            .call(act!(actor => actor.router.get_neighbors()))
+            .await
+    }
+
+    pub async fn get_tun_status(&self) -> Result<TunStatus> {
+        self.api
+            .call(act_ok!(actor => async move { actor.tun_status.clone() }))
+            .await
+    }
+
     pub async fn get_direct_handle(&self) -> Result<Direct> {
         self.api
             .call(act_ok!(actor => async move { actor.direct.clone() }))
             .await
     }
 
+    /// Leaves the network and removes the network adapter.
     pub async fn close(&self) -> Result<()> {
-        warn!("Closing network TODO!");
-
         self.api
             .call(act_ok!(actor => async move {
-                let _ = actor._router.shutdown().await;
-                tokio::time::sleep(Duration::from_millis(500)).await;
-                //actor._endpoint.close().await;
+                actor.closing = true;
+                actor.close_tun().await;
+                // The remote may be unreachable, don't let that block leaving
+                let _ = tokio::time::timeout(CLOSE_STEP_TIMEOUT, actor.direct.close()).await;
+                let _ = tokio::time::timeout(CLOSE_STEP_TIMEOUT, actor.router.close()).await;
+                if tokio::time::timeout(CLOSE_STEP_TIMEOUT, actor._router.shutdown())
+                    .await
+                    .is_err()
+                {
+                    warn!("timed out closing the endpoint");
+                }
             }))
             .await
     }
@@ -147,25 +227,25 @@ impl Network {
 
 impl Actor<anyhow::Error> for NetworkActor {
     async fn run(&mut self) -> Result<()> {
-        let mut ip_tick = tokio::time::interval(Duration::from_millis(500));
+        let mut ip_tick = tokio::time::interval(TUN_TICK);
         ip_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         loop {
             tokio::select! {
-                Ok(action) = self.rx.recv_async() => {
+                action = self.rx.recv_async() => {
+                    let Ok(action) = action else { break };
                     action(self).await;
+                    if self.closing {
+                        break;
+                    }
                 }
                 _ = tokio::signal::ctrl_c() => {
                     break
                 }
 
-                // init tun after ip is assigned
-                _ = ip_tick.tick(), if self.tun.is_none() && matches!(self.router.get_ip_state().await, Ok(RouterIp::AssignedIp(_))) => {
-                    if let Ok(RouterIp::AssignedIp(ip)) = self.router.get_ip_state().await {
-                        if let Ok(tun) = Tun::new((ip.octets()[2],ip.octets()[3]), self._local_to_direct_tx.clone()).await {
-                            self.tun = Some(tun);
-                        }
-                    }
+                // the adapter follows the ip we are assigned
+                _ = ip_tick.tick() => {
+                    self.update_tun().await;
                 }
 
                 Ok(tun_recv) = self.local_to_direct_rx.recv(), if self.tun.is_some() => {
@@ -190,5 +270,49 @@ impl Actor<anyhow::Error> for NetworkActor {
         }
 
         Ok(())
+    }
+}
+
+impl NetworkActor {
+    async fn close_tun(&mut self) {
+        if let Some(tun) = self.tun.take() {
+            let _ = tun.close().await;
+        }
+        self.tun_status.ip = None;
+    }
+
+    async fn update_tun(&mut self) {
+        let ip = match self.router.get_ip_state().await {
+            Ok(RouterIp::AssignedIp(ip)) => Some(ip),
+            _ => None,
+        };
+        if ip == self.tun_status.ip {
+            return;
+        }
+        self.close_tun().await;
+
+        let Some(ip) = ip else { return };
+        if self
+            .last_tun_attempt
+            .is_some_and(|t| t.elapsed() < TUN_RETRY)
+        {
+            return;
+        }
+        self.last_tun_attempt = Some(tokio::time::Instant::now());
+
+        match Tun::new(ip, &self.network_id, self._local_to_direct_tx.clone()).await {
+            Ok(tun) => {
+                info!("network adapter up with ip {ip}");
+                self.tun = Some(tun);
+                self.tun_status = TunStatus {
+                    ip: Some(ip),
+                    error: None,
+                };
+            }
+            Err(e) => {
+                warn!("failed to create network adapter: {e}");
+                self.tun_status.error = Some(format!("failed to create network adapter: {e}"));
+            }
+        }
     }
 }

@@ -2,11 +2,14 @@
 //mod local_networking;
 mod connection;
 mod direct_connect;
+mod identity;
 mod local_networking;
+pub mod manager;
 pub mod network;
 mod router;
 
 pub use connection::ConnState;
 pub use direct_connect::{Direct, DirectMessage};
+pub use identity::{network_id, network_subnet};
 pub use local_networking::Tun;
 pub use router::{IpAssignment, IpCandidate, Router, RouterIp};

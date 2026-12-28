@@ -7,7 +7,7 @@ repository = "https://github.com/rustonbsd/iroh-lan"
 readme = "README.md"
 keywords = ["networking"]
 categories = ["network-programming"]
-version = "0.1.2"
+version = "0.2.0"
 edition = "2024"
 
 
@@ -26,7 +26,8 @@ self-runas = "0.1"
 rand = "0.9"
 pnet_packet = "0.35"
 tun-rs = { version = "2.7.7", features = ["async"] }
-serde = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 futures = "0.3"
 postcard = { version = "1", features = ["use-std"] }
 sha2 = "0.10"
@@ -45,9 +46,4 @@ bench = false
 [[example]]
 name = "participant"
 path = "examples/participant.rs"
-crate-type = ["bin"]
-
-[[example]]
-name = "creator"
-path = "examples/creator.rs"
 crate-type = ["bin"]
