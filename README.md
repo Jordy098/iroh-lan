@@ -117,4 +117,4 @@ Each network uses its own /24 subnet, derived from its name and password:
     usable host range: 10.x.y.2 - 10.x.y.254
     subnet mask: 255.255.255.0
 
-Versions before 0.2 used 172.22.0.0/24 for every network and can't connect to newer ones.
+All peers need version 0.3 or newer. Older versions can't connect to it (0.1 used 172.22.0.0/24 for every network).

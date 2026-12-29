@@ -7,7 +7,8 @@ use sha2::Digest;
 // Bumped whenever peers of an older version could no longer exchange traffic
 // with this one, so that incompatible versions never end up in one network.
 // v2: per network subnet instead of a fixed 172.22.0.0/24
-const PROTOCOL_VERSION: &str = "v2";
+// v3: ip assignments name their peer in the key
+const PROTOCOL_VERSION: &str = "v3";
 
 pub(crate) fn network_secret(name: &str, password: &str) -> Vec<u8> {
     format!("lanparty-{name}-{password}-secret").into_bytes()

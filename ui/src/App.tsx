@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { getVersion } from "@tauri-apps/api/app";
 import { invoke } from "@tauri-apps/api/core";
 import { Button } from "./components/ui/button";
 import { Input } from "./components/ui/input";
@@ -64,6 +65,7 @@ export default function App() {
   const [networks, setNetworks] = useState<NetworkStatus[] | null>(null);
   const [autostart, setAutostart] = useState<AutostartStatus | null>(null);
   const [savingAutostart, setSavingAutostart] = useState(false);
+  const [version, setVersion] = useState("");
 
   const refresh = useCallback(async () => {
     try {
@@ -80,6 +82,7 @@ export default function App() {
   }, [refresh]);
 
   useEffect(() => {
+    getVersion().then(setVersion).catch(console.error);
     invoke<AutostartStatus>("get_autostart").then(setAutostart).catch((e) => toast.error(String(e)));
   }, []);
 
@@ -146,7 +149,7 @@ export default function App() {
 
         <p className="text-[11px] text-muted-foreground leading-relaxed">
           Closing this window keeps your networks connected. Use the tray icon to open it again or to quit.
-          All peers must use the same version of iroh-lan.
+          All peers must use the same version of iroh-lan{version && ` (this is ${version})`}.
         </p>
       </div>
     </div>

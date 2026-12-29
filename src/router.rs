@@ -12,7 +12,7 @@ use ed25519_dalek::{SigningKey, VerifyingKey};
 use futures::StreamExt;
 use iroh_blobs::store::mem::MemStore;
 use iroh_docs::{
-    AuthorId, Entry, NamespaceSecret,
+    AuthorId, NamespaceSecret,
     api::Doc,
     protocol::Docs,
     store::{Query, QueryBuilder, SingleLatestPerKeyQuery},
@@ -31,7 +31,7 @@ use crate::identity::{network_secret, network_subnet, same_subnet, topic_hash};
 
 const IP_TICK: Duration = Duration::from_millis(500);
 const IP_CONFLICT_CHECK: Duration = Duration::from_secs(5);
-const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(30);
+const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(15);
 const REJOIN_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone)]
@@ -209,7 +209,7 @@ impl Builder {
                 endpoint_id: endpoint.id(),
                 _topic: Some(topic),
                 rx,
-                blobs,
+                _blobs: blobs,
                 my_ip: RouterIp::NoIp,
                 subnet,
                 preferred_ip,
@@ -260,7 +260,7 @@ struct RouterActor {
     pub _gossip_sender: GossipSender,
     pub _gossip_receiver: GossipReceiver,
 
-    pub(crate) blobs: MemStore,
+    _blobs: MemStore,
     pub(crate) _docs: Docs,
     pub(crate) doc: Doc,
     pub(crate) author_id: AuthorId,
@@ -413,6 +413,11 @@ impl Router {
                     }
                 }
 
+                // online, but nothing known about its ip yet
+                for peer in actor._gossip_receiver.neighbors().await {
+                    map.entry(peer).or_insert(None);
+                }
+
                 map.remove(&actor.endpoint_id);
 
                 Ok(map.into_iter().collect())
@@ -479,28 +484,20 @@ pub struct IpCandidate {
     pub endpoint_id: EndpointId,
 }
 
-async fn entry_to_value<S: for<'a> Deserialize<'a>>(
-    blobs: MemStore,
-    entry: &Entry,
-) -> anyhow::Result<S> {
-    let b = blobs.get_bytes(entry.content_hash()).await?;
-    postcard::from_bytes::<S>(&b).context("failed to deserialize value")
-}
-
-fn query(q: impl Into<String>) -> impl Into<Query> {
-    QueryBuilder::<SingleLatestPerKeyQuery>::default()
-        .key_exact(q.into())
-        .build()
-}
-
 fn query_prefix(q: impl Into<String>) -> impl Into<Query> {
     QueryBuilder::<SingleLatestPerKeyQuery>::default()
         .key_prefix(q.into())
         .build()
 }
 
-fn key_ip_assigned(ip: Ipv4Addr) -> String {
-    format!("/assigned/ip/{ip}")
+// The keys carry all information. Entry contents are transferred separately and
+// may never arrive, so nothing must depend on them.
+fn key_ip_assigned(ip: Ipv4Addr, endpoint_id: EndpointId) -> String {
+    format!("/assigned/ip/{ip}/{endpoint_id}")
+}
+
+fn key_prefix_ip_assigned(ip: Ipv4Addr) -> String {
+    format!("/assigned/ip/{ip}/")
 }
 
 fn key_ip_assigned_prefix() -> String {
@@ -515,9 +512,27 @@ fn key_ip_candidate_prefix() -> String {
     "/candidates/ip/".to_string()
 }
 
-// "/assigned/ip/{ip}" and "/candidates/ip/{ip}/{endpoint_id}"
-fn ip_from_key(key: &[u8]) -> Option<Ipv4Addr> {
-    std::str::from_utf8(key).ok()?.split('/').nth(3)?.parse().ok()
+// "/assigned/ip/{ip}/{endpoint_id}" and "/candidates/ip/{ip}/{endpoint_id}"
+fn parse_key(key: &[u8]) -> Option<(Ipv4Addr, EndpointId)> {
+    let mut parts = std::str::from_utf8(key).ok()?.split('/').skip(3);
+    Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
+}
+
+/// If several peers claimed an ip the latest claim wins, on every node alike.
+/// Sorted from oldest to newest.
+fn current_assignments(claims: Vec<(u64, IpAssignment)>) -> Vec<IpAssignment> {
+    let mut latest: BTreeMap<Ipv4Addr, (u64, EndpointId)> = BTreeMap::new();
+    for (timestamp, a) in claims {
+        let claim = (timestamp, a.endpoint_id);
+        let current = latest.entry(a.ip).or_insert(claim);
+        *current = (*current).max(claim);
+    }
+    let mut current: Vec<_> = latest.into_iter().collect();
+    current.sort_by_key(|(_, claim)| *claim);
+    current
+        .into_iter()
+        .map(|(ip, (_, endpoint_id))| IpAssignment { ip, endpoint_id })
+        .collect()
 }
 
 /// Picks the address to request: the preferred one, else the one after the
@@ -548,112 +563,77 @@ fn key_prefix_ip_candidates(ip: Ipv4Addr) -> String {
 }
 
 impl RouterActor {
-    async fn read_all_ip_assignments(&mut self) -> Result<Vec<IpAssignment>> {
-        let entries = self
+    async fn read_entries(&mut self, prefix: String) -> Result<Vec<(u64, Ipv4Addr, EndpointId)>> {
+        Ok(self
             .doc
-            .get_many(query_prefix(key_ip_assigned_prefix()))
+            .get_many(query_prefix(prefix))
             .await?
             .collect::<Vec<_>>()
             .await
-            .iter()
-            .filter_map(|entry| entry.as_ref().ok())
-            .cloned()
-            .collect::<Vec<_>>();
+            .into_iter()
+            .flatten()
+            .filter_map(|e| parse_key(e.key()).map(|(ip, id)| (e.timestamp(), ip, id)))
+            .collect())
+    }
 
-        let mut assignments = Vec::new();
-        for entry in entries {
-            if let Ok(assignment) = entry_to_value::<IpAssignment>(self.blobs.clone(), &entry).await
-            {
-                assignments.push(assignment);
-            }
-        }
+    async fn read_assignments(&mut self, prefix: String) -> Result<Vec<IpAssignment>> {
+        let claims = self
+            .read_entries(prefix)
+            .await?
+            .into_iter()
+            .map(|(t, ip, endpoint_id)| (t, IpAssignment { ip, endpoint_id }))
+            .collect();
+        Ok(current_assignments(claims))
+    }
 
-        Ok(assignments)
+    async fn read_candidates(&mut self, prefix: String) -> Result<Vec<IpCandidate>> {
+        Ok(self
+            .read_entries(prefix)
+            .await?
+            .into_iter()
+            .map(|(_, ip, endpoint_id)| IpCandidate { ip, endpoint_id })
+            .collect())
+    }
+
+    async fn read_all_ip_assignments(&mut self) -> Result<Vec<IpAssignment>> {
+        self.read_assignments(key_ip_assigned_prefix()).await
     }
 
     async fn read_all_ip_candidates(&mut self) -> Result<Vec<IpCandidate>> {
-        let entries = self
-            .doc
-            .get_many(query_prefix(key_ip_candidate_prefix()))
-            .await?
-            .collect::<Vec<_>>()
-            .await
-            .iter()
-            .filter_map(|entry| entry.as_ref().ok())
-            .cloned()
-            .collect::<Vec<_>>();
-
-        let mut candidates = Vec::new();
-        for entry in entries {
-            if let Ok(candidate) = entry_to_value::<IpCandidate>(self.blobs.clone(), &entry).await {
-                candidates.push(candidate);
-            }
-        }
-
-        Ok(candidates)
+        self.read_candidates(key_ip_candidate_prefix()).await
     }
 
-    // Assigned IPs
-    //
-    // `Ok(None)` means free. An entry whose content has not arrived yet is an
-    // error, the ip must not be taken in that case.
+    // Assigned IPs, `None` means free
     async fn read_ip_assignment(&mut self, ip: Ipv4Addr) -> Result<Option<IpAssignment>> {
-        match self.doc.get_one(query(key_ip_assigned(ip))).await? {
-            Some(entry) => Ok(Some(
-                entry_to_value::<IpAssignment>(self.blobs.clone(), &entry).await?,
-            )),
-            None => Ok(None),
-        }
+        Ok(self
+            .read_assignments(key_prefix_ip_assigned(ip))
+            .await?
+            .pop())
     }
 
-    // Every ip with an assignment or a candidate, read from the keys so that
-    // entries whose content is still missing count as well.
+    // Every ip another peer has or is asking for
     async fn read_used_ips(&mut self) -> Result<HashSet<Ipv4Addr>> {
-        let me = self.endpoint_id.to_string();
-        let mut used = HashSet::new();
-        for prefix in [key_ip_assigned_prefix(), key_ip_candidate_prefix()] {
-            let entries = self
-                .doc
-                .get_many(query_prefix(prefix))
+        let me = self.endpoint_id;
+        let mut used: HashSet<Ipv4Addr> = self
+            .read_all_ip_assignments()
+            .await?
+            .into_iter()
+            .filter(|a| a.endpoint_id != me)
+            .map(|a| a.ip)
+            .collect();
+        used.extend(
+            self.read_all_ip_candidates()
                 .await?
-                .collect::<Vec<_>>()
-                .await;
-            for entry in entries.into_iter().flatten() {
-                // our own leftover candidates don't block us
-                if entry.key().ends_with(me.as_bytes()) {
-                    continue;
-                }
-                used.extend(ip_from_key(entry.key()));
-            }
-        }
+                .into_iter()
+                .filter(|c| c.endpoint_id != me)
+                .map(|c| c.ip),
+        );
         Ok(used)
     }
 
     // Candidate IPs
     async fn read_ip_candidates(&mut self, ip: Ipv4Addr) -> Result<Vec<IpCandidate>> {
-        let entries = self
-            .doc
-            .get_many(query_prefix(key_prefix_ip_candidates(ip)))
-            .await?
-            .collect::<Vec<_>>()
-            .await;
-        debug!(
-            "candidates for {ip}: {:?}",
-            entries
-                .iter()
-                .map(|e| e.as_ref().ok().map(|e| e.content_hash()))
-                .collect::<Vec<_>>()
-        );
-        let mut candidates = Vec::new();
-        for entry in entries.into_iter().flatten() {
-            if let Ok(b) = self.blobs.get_bytes(entry.content_hash()).await {
-                if let Ok(candidate) = postcard::from_bytes::<IpCandidate>(&b) {
-                    candidates.push(candidate);
-                }
-            }
-        }
-
-        Ok(candidates)
+        self.read_candidates(key_prefix_ip_candidates(ip)).await
     }
 
     // write ip assigned
@@ -691,7 +671,7 @@ impl RouterActor {
         // 2. delete all candidates for this ip
         let data = postcard::to_stdvec(&IpAssignment { ip, endpoint_id })?;
         self.doc
-            .set_bytes(self.author_id, key_ip_assigned(ip), data)
+            .set_bytes(self.author_id, key_ip_assigned(ip, endpoint_id), data)
             .await?;
 
         let _ = self
@@ -747,6 +727,7 @@ impl RouterActor {
         self.read_all_ip_assignments()
             .await?
             .iter()
+            .rev()
             .find(|assignment| assignment.endpoint_id == endpoint_id)
             .map(|a| a.ip)
             .ok_or_else(|| anyhow::anyhow!("no ip found for endpoint_id"))
@@ -801,7 +782,7 @@ impl RouterActor {
         Ok(self
             .preferred_ip
             .filter(|ip| mine.contains(ip))
-            .or_else(|| mine.first().copied()))
+            .or_else(|| mine.last().copied()))
     }
 
     async fn resolve_ip_conflict(&mut self) {
@@ -853,11 +834,27 @@ mod tests {
     }
 
     #[test]
-    fn parses_ips_from_keys() {
+    fn keys_carry_ip_and_peer() {
         let id = SecretKey::generate(&mut rand::rng()).public();
-        assert_eq!(ip_from_key(key_ip_assigned(ip(5)).as_bytes()), Some(ip(5)));
-        assert_eq!(ip_from_key(key_ip_candidate(ip(6), id).as_bytes()), Some(ip(6)));
-        assert_eq!(ip_from_key(b"/other"), None);
+        assert_eq!(parse_key(key_ip_assigned(ip(5), id).as_bytes()), Some((ip(5), id)));
+        assert_eq!(parse_key(key_ip_candidate(ip(6), id).as_bytes()), Some((ip(6), id)));
+        assert_eq!(parse_key(b"/assigned/ip/10.80.7.5"), None);
+        assert_eq!(parse_key(b"/other"), None);
+    }
+
+    #[test]
+    fn latest_claim_of_an_ip_wins_in_any_order() {
+        let [a, b] = [(); 2].map(|_| SecretKey::generate(&mut rand::rng()).public());
+        let claim = |t, host, endpoint_id| (t, IpAssignment { ip: ip(host), endpoint_id });
+        let mut claims = vec![claim(1, 2, a), claim(5, 2, b), claim(3, 3, a)];
+        for _ in 0..2 {
+            let current: Vec<_> = current_assignments(claims.clone())
+                .into_iter()
+                .map(|c| (c.ip, c.endpoint_id))
+                .collect();
+            assert_eq!(current, [(ip(3), a), (ip(2), b)]);
+            claims.reverse();
+        }
     }
 
     #[test]
@@ -868,5 +865,74 @@ mod tests {
         assert_eq!(record_peers([]), [[0; 32]; 5]);
         assert_eq!(record_peers(ids[..1].to_vec())[0], *ids[0].as_bytes());
         assert_eq!(record_peers(ids.clone())[4], *ids[4].as_bytes());
+    }
+
+    /// Peers have to see each other even if the separate transfer of entry
+    /// contents fails. Here it always does, nobody serves the blobs protocol.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn peers_are_listed_without_entry_contents() {
+        use iroh::discovery::static_provider::StaticProvider;
+
+        let addresses = StaticProvider::new();
+        let name = format!("list-{}", rand::random::<u64>());
+        let keys = [
+            SecretKey::generate(&mut rand::rng()),
+            SecretKey::generate(&mut rand::rng()),
+        ];
+        let mut tasks = Vec::new();
+        for i in 0..2 {
+            let endpoint = Endpoint::empty_builder(iroh::RelayMode::Disabled)
+                .secret_key(keys[i].clone())
+                .discovery(addresses.clone())
+                .bind()
+                .await
+                .unwrap();
+            addresses.set_endpoint_info(endpoint.addr());
+            let gossip = Gossip::builder().spawn(endpoint.clone());
+            let blobs = MemStore::default();
+            let docs = Docs::memory()
+                .spawn(endpoint.clone(), (*blobs).clone(), gossip.clone())
+                .await
+                .unwrap();
+            let protocols = iroh::protocol::Router::builder(endpoint.clone())
+                .accept(iroh_gossip::ALPN, gossip.clone())
+                .accept(iroh_docs::ALPN, docs.clone())
+                .spawn();
+            let builder = Router::builder()
+                .entry_name(&name)
+                .password("pw")
+                .secret_key(keys[i].clone())
+                .endpoint(endpoint)
+                .gossip(gossip)
+                .docs(docs)
+                .blobs(blobs)
+                .known_peers(vec![keys[1 - i].public()]);
+            tasks.push(tokio::spawn(async move {
+                (builder.build().await.unwrap(), protocols)
+            }));
+        }
+        let mut nodes = Vec::new();
+        for task in tasks {
+            nodes.push(task.await.unwrap());
+        }
+
+        let mut seen = Vec::new();
+        for _ in 0..80 {
+            seen.clear();
+            for (router, _) in &nodes {
+                seen.push((router.get_ip_state().await.unwrap(), router.get_peers().await.unwrap()));
+            }
+            let sees = |i: usize| {
+                let RouterIp::AssignedIp(other) = seen[1 - i].0 else {
+                    return false;
+                };
+                seen[i].1 == [(keys[1 - i].public(), Some(other))]
+            };
+            if sees(0) && sees(1) && seen[0].0 != seen[1].0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        panic!("peers don't see each other: {seen:#?}");
     }
 }
